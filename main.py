@@ -249,7 +249,7 @@ class MemePlugin(Star):
                 meme_images.append(MemeImage(sender_name, avatar))
             # 还不够 → bot头像
             if len(meme_images) < params.max_images:
-                if bot_avatar := await self.get_avatar(event, self_id):
+                if bot_avatar := await self._get_bot_avatar(event):
                     meme_images.append(MemeImage("我", bot_avatar))
             meme_images = meme_images[: params.max_images]
 
@@ -461,7 +461,7 @@ class MemePlugin(Star):
             if use_avatar := await self.get_avatar(event, send_id):
                 meme_images.insert(0, MemeImage(sender_name, use_avatar))
         if len(meme_images) < max_images:
-            if bot_avatar := await self.get_avatar(event, self_id):
+            if bot_avatar := await self._get_bot_avatar(event):
                 meme_images.insert(0, MemeImage("我", bot_avatar))
         meme_images = meme_images[:max_images]
 
@@ -473,6 +473,46 @@ class MemePlugin(Star):
         texts = texts[:max_texts]
 
         return meme_images, texts, options
+
+    async def _get_bot_avatar(self, event: AstrMessageEvent) -> bytes | None:
+        """获取 QQ 官方 Bot 自己的头像图片。按 platform_id 缓存 avatar URL。
+        通过 @me 接口获取头像 URL 并下载。
+        """
+        platform_id = event.get_platform_id() or "__default__"
+
+        if platform_id in self._cached_bot_avatar_url:
+            url = self._cached_bot_avatar_url[platform_id]
+            data = await self._download_image(url)
+            if data:
+                return data
+            del self._cached_bot_avatar_url[platform_id]
+
+        from astrbot.core.platform.sources.qqofficial_webhook.qo_webhook_adapter import QQOfficialWebhookPlatformAdapter
+        from astrbot.core.platform.sources.qqofficial.qqofficial_platform_adapter import QQOfficialPlatformAdapter
+
+        platform_insts = self.context.platform_manager.platform_insts
+        if isinstance(platform_insts, dict):
+            platform_insts = platform_insts.values()
+
+        for p in platform_insts:
+            if platform_id and p.meta().id != platform_id:
+                continue
+            if isinstance(p, (QQOfficialPlatformAdapter, QQOfficialWebhookPlatformAdapter)):
+                try:
+                    client = getattr(p, "client", None)
+                    if client and hasattr(client, "api"):
+                        user = await client.api.me()
+                        if user and (url := user.get("avatar")):
+                            self._cached_bot_avatar_url[platform_id] = url
+                            logger.info(f"[memelite_rs] Bot avatar URL cached (from @me)")
+                            data = await self._download_image(url)
+                            if data:
+                                logger.info(f"[memelite_rs] Bot avatar OK (@me)")
+                                return data
+                except Exception as e:
+                    logger.warning(f"[memelite_rs] Bot avatar @me failed: {e}")
+
+        return None
 
     @staticmethod
     async def _meme_generate(
@@ -580,6 +620,68 @@ class MemePlugin(Star):
                     logger.info(f"[memelite_rs] AppID={appid[:8]}... (platform={platform_name})")
                     return str(appid)
         logger.warning(f"[memelite_rs] AppID未找到")
+        return ""
+
+    _cached_bot_openid: dict[str, str] = {}
+    _cached_bot_avatar_url: dict[str, str] = {}
+
+    async def _get_bot_openid(self, event: AstrMessageEvent) -> str:
+        """获取 QQ 官方 Bot 在群里的 member_openid。按 platform_id 缓存。
+
+        优先从消息事件中提取（bot 被 @ 时 mentions 携带），其次通过 @me 接口。
+        """
+        platform_id = event.get_platform_id() or "__default__"
+        if platform_id in self._cached_bot_openid:
+            return self._cached_bot_openid[platform_id]
+
+        # 方式1: 从当前消息事件中提取（bot被@时self_id就是member_openid）
+        raw_self = (event.get_self_id() or "").strip()
+        if raw_self and raw_self not in ("qq_official", "unknown_selfid") and len(raw_self) > 20:
+            self._cached_bot_openid[platform_id] = raw_self
+            logger.info(f"[memelite_rs] Bot openid={raw_self[:8]}... (from event.self_id, platform={platform_id})")
+            return raw_self
+
+        # 方式2: 从原始payload的mentions中提取 bot 自己的 member_openid
+        try:
+            raw_msg = getattr(event, "message_obj", None)
+            if raw_msg is not None:
+                raw_payload = getattr(raw_msg, "raw_message", None)
+                mentions = getattr(raw_payload, "mentions", None) or []
+                for m in mentions:
+                    if getattr(m, "is_you", False) and (mid := getattr(m, "id", None)):
+                        mid = str(mid)
+                        if len(mid) > 20:
+                            self._cached_bot_openid[platform_id] = mid
+                            logger.info(f"[memelite_rs] Bot openid={mid[:8]}... (from mentions, platform={platform_id})")
+                            return mid
+        except Exception:
+            pass
+
+        # 方式3: @me 接口兜底
+
+        from astrbot.core.platform.sources.qqofficial_webhook.qo_webhook_adapter import QQOfficialWebhookPlatformAdapter
+        from astrbot.core.platform.sources.qqofficial.qqofficial_platform_adapter import QQOfficialPlatformAdapter
+
+        platform_insts = self.context.platform_manager.platform_insts
+        if isinstance(platform_insts, dict):
+            platform_insts = platform_insts.values()
+
+        for p in platform_insts:
+            if platform_id and p.meta().id != platform_id:
+                continue
+            if isinstance(p, (QQOfficialPlatformAdapter, QQOfficialWebhookPlatformAdapter)):
+                try:
+                    client = getattr(p, "client", None)
+                    if client and hasattr(client, "api"):
+                        user = await client.api.me()
+                        logger.info(f"[memelite_rs] @me raw: { {k: (v[:16]+'...' if isinstance(v,str) and len(v)>16 else v) for k,v in user.items()} }")
+                        if user and (uid := user.get("union_openid") or user.get("id")):
+                            self._cached_bot_openid[platform_id] = uid
+                            logger.info(f"[memelite_rs] Bot openid={uid[:8]}... (from @me, platform={platform_id}, field={'union_openid' if user.get('union_openid') else 'id'})")
+                            return self._cached_bot_openid[platform_id]
+                except Exception as e:
+                    logger.warning(f"[memelite_rs] @me 接口失败: {e}")
+
         return ""
 
     @staticmethod
@@ -691,18 +793,17 @@ class MemePlugin(Star):
                     logger.info(f"[memelite_rs] avatar OK (native): uid={user_id[:8]}...")
                     return data
 
-            # 方式3: qlogo回退（先user_id，再appid兜底bot自身头像）
+            # 方式3: qlogo回退
             appid = self._get_appid(platform_id=event.get_platform_id())
             if appid:
-                for uid in (user_id, appid):
-                    url = _AVATAR_TEMPLATE.format(
-                        appid=quote(appid, safe=""),
-                        member_openid=quote(uid, safe=""),
-                    )
-                    data = await self._download_image(url)
-                    if data:
-                        logger.info(f"[memelite_rs] avatar OK (qlogo): uid={uid[:8]}...")
-                        return data
+                url = _AVATAR_TEMPLATE.format(
+                    appid=quote(appid, safe=""),
+                    member_openid=quote(user_id, safe=""),
+                )
+                data = await self._download_image(url)
+                if data:
+                    logger.info(f"[memelite_rs] avatar OK (qlogo): uid={user_id[:8]}...")
+                    return data
 
             logger.warning(f"[memelite_rs] avatar FAIL: uid={user_id[:16]}")
             return None
