@@ -213,56 +213,88 @@ class MemePlugin(Star):
             matched = next((t for t in triggers if message_str.startswith(t)), "随机meme")
             text = message_str.removeprefix(matched).strip() or None
             logger.info(f"[memelite_rs] 随机: 匹配={matched}, 文本={text}")
-            # 筛选可用meme（排除被禁用的）
+
+            # 排除被禁用的meme
             available = [m for m in self.memes if m.key not in self.memes_disabled_list]
             if not available:
                 logger.warning("[memelite_rs] 随机: 没有可用meme")
                 yield event.plain_result("没有可用的meme了……全被你禁光了是吧。")
                 return
 
-            # 如果传了文本，优先选需要文本的meme；否则随机
-            if text and text.strip():
-                text_candidates = [m for m in available if m.info.params.max_texts > 0]
-                if text_candidates:
-                    meme = random.choice(text_candidates)
-                else:
-                    meme = random.choice(available)
-            else:
-                meme = random.choice(available)
-
-            params = meme.info.params
+            # 先收集可用素材，再按素材能力筛选模因
             send_id = event.get_sender_id()
             self_id = event.get_self_id()
             sender_name = str(event.get_sender_name())
 
             meme_images: list[MemeImage] = []
-            texts: list[str] = []
-            options: dict[str, Union[bool, str, int, float]] = {}
-
-            # 获取发送者额外信息（昵称/性别）
-            if result := await self._get_extra(event, target_id=send_id):
-                nickname, sex = result
-                options["name"], options["gender"] = nickname, sex
-
             # 头像：发送者
             if avatar := await self.get_avatar(event, send_id):
                 meme_images.append(MemeImage(sender_name, avatar))
             # 还不够 → bot头像
-            if len(meme_images) < params.max_images:
+            if len(meme_images) < max(m.info.params.max_images for m in available):
                 if bot_avatar := await self._get_bot_avatar(event):
                     meme_images.append(MemeImage("我", bot_avatar))
-            meme_images = meme_images[: params.max_images]
 
             # 文本
+            texts: list[str] = []
             if text and text.strip():
                 texts = text.strip().split()
-            if len(texts) < params.min_texts and params.default_texts:
-                texts.extend(params.default_texts)
-            texts = texts[: params.max_texts]
+
+            # 按素材能力筛选：min_images <= 拥有图片数, min_texts <= 拥有文字数
+            image_count = len(meme_images)
+            text_count = len(texts)
+
+            # 如果用户提供了文字，优先选需要文字的模因
+            if text_count > 0:
+                candidates = [
+                    m for m in available
+                    if m.info.params.min_images <= image_count
+                    and m.info.params.min_texts <= text_count
+                    and m.info.params.max_texts > 0
+                ]
+                if not candidates:
+                    candidates = [
+                        m for m in available
+                        if m.info.params.min_images <= image_count
+                        and m.info.params.min_texts <= text_count
+                    ]
+            else:
+                candidates = [
+                    m for m in available
+                    if m.info.params.min_images <= image_count
+                    and m.info.params.min_texts <= text_count
+                ]
+
+            if not candidates:
+                # 退而求其次：只要求图片数量匹配
+                candidates = [
+                    m for m in available
+                    if m.info.params.min_images <= image_count
+                ]
+            if not candidates:
+                # 再退：完全不筛选
+                candidates = available
+
+            meme = random.choice(candidates)
+            params = meme.info.params
+
+            # 裁剪到模因允许的上限
+            use_images = meme_images[: params.max_images]
+            use_texts = texts[: params.max_texts]
+            # 文本还不够 → 用默认文本填充
+            if len(use_texts) < params.min_texts and params.default_texts:
+                use_texts.extend(params.default_texts)
+            use_texts = use_texts[: params.max_texts]
+
+            # 获取发送者额外信息（昵称/性别）
+            options: dict[str, Union[bool, str, int, float]] = {}
+            if result := await self._get_extra(event, target_id=send_id):
+                nickname, sex = result
+                options["name"], options["gender"] = nickname, sex
 
             # 生成
-            logger.info(f"[memelite_rs] 随机: 开始生成 meme={meme.key} images={len(meme_images)} texts={texts}")
-            image = await self._meme_generate(meme, meme_images, texts, options)
+            logger.info(f"[memelite_rs] 随机: selected={meme.key} images={len(use_images)} texts={use_texts} candidates={len(candidates)}")
+            image = await self._meme_generate(meme, use_images, use_texts, options)
             if not image:
                 yield event.plain_result("meme生成失败……再试一次？")
                 return
@@ -273,7 +305,6 @@ class MemePlugin(Star):
                 except Exception:
                     pass
 
-            # 发图 + 顺便告诉用户抽到了哪个meme
             chain = [
                 Comp.Plain(f"\U0001f3b2 抽到了「{meme.key}」"),
                 Comp.Image.fromBytes(image),
@@ -555,7 +586,7 @@ class MemePlugin(Star):
             logger.error(result.feedback)
 
         if not isinstance(result, bytes):
-            raise NotImplementedError
+            return None
 
         return result
 
