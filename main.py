@@ -1,6 +1,7 @@
 import asyncio
 import base64
 import random
+import re
 import aiohttp
 from urllib.parse import quote
 from meme_generator import (
@@ -356,21 +357,24 @@ class MemePlugin(Star):
         # ---- 入口日志（调试用，稳定后可删除） ----
         logger.info(f"[memelite_rs] handle: {message_str[:40]}")
 
+        # 剥掉 <@openid> 方便关键词匹配（QQ官方Bot的@在纯文本里）
+        match_str = re.sub(r"<@[A-Z0-9]+>", "", message_str).strip()
+
         # ---- 随机 meme ----
         random_triggers = ["随机meme", "随机表情", "来一张"]
-        if any(message_str.startswith(t) for t in random_triggers):
-            logger.info(f"[memelite_rs] 随机meme触发: {message_str[:30]}")
+        if any(match_str.startswith(t) for t in random_triggers):
+            logger.info(f"[memelite_rs] 随机meme触发: {match_str[:30]}")
             async for result in self._random_meme_logic(event, message_str):
                 yield result
             return
 
         if self.fuzzy_match:
             # 模糊匹配：检查关键词是否在消息字符串中
-            keyword = next((k for k in self.meme_keywords if k in message_str), None)
+            keyword = next((k for k in self.meme_keywords if k in match_str), None)
         else:
             # 精确匹配：检查关键词是否等于消息字符串的第一个单词
             keyword = next(
-                (k for k in self.meme_keywords if k == message_str.split()[0]), None
+                (k for k in self.meme_keywords if k == match_str.split()[0]), None
             )
 
         if not keyword or keyword in self.memes_disabled_list:
@@ -454,12 +458,14 @@ class MemePlugin(Star):
                 if seg_qq != self_id:
                     target_ids.append(seg_qq)
                     if at_avatar := await self.get_avatar(event, seg_qq):
+                        at_name = seg_qq  # 先拿不到昵称就用openid兜底
+                        meme_images.append(MemeImage(at_name, at_avatar))
                         # 从消息平台获取At者的额外参数
                         if result := await self._get_extra(event, target_id=seg_qq):
                             nickname, sex = result
                             options["name"], options["gender"] = nickname, sex
-                            target_names.append(nickname)
-                            meme_images.append(MemeImage(nickname, at_avatar))
+                            meme_images[-1] = MemeImage(nickname, at_avatar)
+                        target_names.append(at_name)
 
             elif isinstance(_seg, Comp.Plain):
                 plains: list[str] = _seg.text.strip().split()
@@ -476,6 +482,18 @@ class MemePlugin(Star):
         # 遍历原始消息段落
         for seg in messages:
             await _process_segment(seg, sender_name)
+
+        # QQ官方Bot的@只在纯文本里，没有At段 → 从文本提取 <@openid>
+        if not target_ids:
+            fallback_at = re.compile(r"<@([A-Z0-9]{20,})>")
+            for seg in messages:
+                if isinstance(seg, Comp.Plain):
+                    for m in fallback_at.finditer(seg.text):
+                        at_openid = m.group(1)
+                        if at_openid != self_id and at_openid != send_id:
+                            target_ids.append(at_openid)
+                            if at_avatar := await self.get_avatar(event, at_openid):
+                                meme_images.append(MemeImage(at_openid, at_avatar))
 
         # 从消息平台获取发送者的额外参数
         if not target_ids:
