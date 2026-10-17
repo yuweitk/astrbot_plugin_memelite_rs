@@ -1,0 +1,4 @@
+__pycache__/
+*.pyc
+.bot_openid_cache.json
+main.py.bak_*
