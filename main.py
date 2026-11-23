@@ -370,14 +370,20 @@ class MemePlugin(Star):
                 yield result
             return
 
+        # 空消息保护：纯 @ / 纯空白剥掉 <@openid> 后 match_str 会变成空串，
+        # 此时 match_str.split()[0] 会抛 IndexError，必须提前返回
+        if not match_str:
+            logger.info(f"[memelite_rs] 剥除@后为空，跳过: '{message_str[:40]}'")
+            return
+
         if self.fuzzy_match:
             # 模糊匹配：检查关键词是否在消息字符串中
             keyword = next((k for k in self.meme_keywords if k in match_str), None)
         else:
             # 精确匹配：检查关键词是否等于消息字符串的第一个单词
-            keyword = next(
-                (k for k in self.meme_keywords if k == match_str.split()[0]), None
-            )
+            # 用 split() or [""] 兜底，即使返回空列表也不会下标越界
+            _first_word = (match_str.split() or [""])[0]
+            keyword = next((k for k in self.meme_keywords if k == _first_word), None)
 
         if not keyword or keyword in self.memes_disabled_list:
             if len(message_str) < 10:
