@@ -5,7 +5,7 @@ import os
 import random
 import re
 import aiohttp
-from urllib.parse import quote
+from urllib.parse import quote, unquote, urlparse
 from meme_generator import (
     DeserializeError,
     ImageAssetMissing,
@@ -480,6 +480,76 @@ class MemePlugin(Star):
             if keyword == meme.key or any(k == keyword for k in meme.info.keywords):
                 return meme
 
+    async def _load_image_segment(self, seg) -> bytes | None:
+        """从图片消息段的 url/file 读取图片字节。
+
+        兼容:
+        - QQ官方适配器: url 为空, file 是 https URL (Image.fromURL)
+        - AstrBot 预处理阶段: url/file 被替换为本地临时文件路径
+        - file:// URI 与 base64:// / data:image 数据
+        """
+        refs = [getattr(seg, "url", None), getattr(seg, "file", None)]
+        for ref in refs:
+            if not ref:
+                continue
+            if isinstance(ref, (bytes, bytearray)):
+                return bytes(ref)
+            if not isinstance(ref, str):
+                continue
+            ref = ref.strip()
+            if not ref:
+                continue
+            if ref.startswith(("http://", "https://")):
+                data = await self._download_image(ref)
+                if data:
+                    return data
+                continue
+            if ref.startswith("base64://"):
+                try:
+                    data = base64.b64decode(ref[len("base64://") :])
+                    if data:
+                        return data
+                except Exception:
+                    pass
+                continue
+            if ref.startswith("data:image"):
+                try:
+                    data = base64.b64decode(ref.split(",", 1)[1])
+                    if data:
+                        return data
+                except Exception:
+                    pass
+                continue
+            if ref.startswith("file://"):
+                try:
+                    path = unquote(urlparse(ref).path)
+                    if os.path.isfile(path):
+                        with open(path, "rb") as fp:
+                            data = fp.read()
+                        if data:
+                            return data
+                except Exception:
+                    pass
+                continue
+            # 本地文件路径 (预处理阶段落盘的临时图片)
+            try:
+                if os.path.isfile(ref):
+                    with open(ref, "rb") as fp:
+                        data = fp.read()
+                    if data:
+                        return data
+                    continue
+            except Exception:
+                pass
+            # 兜底: 裸 base64 字符串
+            try:
+                data = base64.b64decode(ref)
+                if data:
+                    return data
+            except Exception:
+                continue
+        return None
+
     async def _get_parms(self, event: AstrMessageEvent, keyword: str, meme: Meme):
         """收集参数"""
         meme_images: list[MemeImage] = []
@@ -512,23 +582,15 @@ class MemePlugin(Star):
                     at_before_keyword = _at_pos < _kw_pos
                 break
         at_img_ids: set[int] = set()  # 来自At收集的头像标记(用于位置重排)
+        img_ids: set[int] = set()  # 来自图片消息的真实图片标记(图片优先, 头像兜底)
 
         async def _process_segment(_seg, name):
             """从消息段中获取参数"""
             if isinstance(_seg, Comp.Image):
-                if hasattr(_seg, "url") and _seg.url:
-                    img_url = _seg.url
-                    if file_content := await self.download_image(img_url):
-                        meme_images.append(MemeImage(name, file_content))
-
-                elif hasattr(_seg, "file"):
-                    file_content = _seg.file
-                    if isinstance(file_content, str):
-                        if file_content.startswith("base64://"):
-                            file_content = file_content[len("base64://") :]
-                        file_content = base64.b64decode(file_content)
-                    if isinstance(file_content, bytes):
-                        meme_images.append(MemeImage(name, file_content))
+                file_content = await self._load_image_segment(_seg)
+                if file_content:
+                    meme_images.append(MemeImage(name, file_content))
+                    img_ids.add(id(meme_images[-1]))
 
             elif isinstance(_seg, Comp.At):
                 seg_qq = str(_seg.qq)
@@ -589,38 +651,56 @@ class MemePlugin(Star):
         if not target_names:
             target_names.append(sender_name)
 
-        # ---- v2.0.8: 按At与关键词的相对位置组装头像顺序 ----
-        # 语序: 施动者在动词(关键词)前, 受动者在后
-        #   摸摸 @A → 我摸A → 单图=A;          双图=[我, A]
-        #   @A 摸摸 → A摸我 → 单图=我(发送者); 双图=[A, 我]
-        if max_images >= 2 and at_img_ids:
-            # 双图meme(如击剑): 施动者在左, 受动者在右
-            at_part = [i for i in meme_images if id(i) in at_img_ids]
-            rest = [i for i in meme_images if id(i) not in at_img_ids]
-            meme_images = (at_part + rest) if at_before_keyword else (rest + at_part)
+        # ---- 图片优先: 引用的图片 / 随消息发出的图片优先用于制作, 头像只做兜底 ----
+        real_images = [i for i in meme_images if id(i) in img_ids]
+        if real_images:
+            # 有真实图片时不再用 @头像 顶替; 头像仅在图片数量不足 max_images 时补位
+            meme_images = real_images[:max_images]
+            at_img_ids.clear()
             if len(meme_images) < max_images:
                 if use_avatar := await self.get_avatar(event, send_id):
-                    if at_before_keyword:
-                        meme_images.append(MemeImage(sender_name, use_avatar))
-                    else:
-                        meme_images.insert(0, MemeImage(sender_name, use_avatar))
-        else:
-            if at_img_ids and at_before_keyword:
-                # 单图meme且At在前: At者是施动者, 受动者=发送者 → 丢弃At头像改用sender
-                meme_images = [i for i in meme_images if id(i) not in at_img_ids]
-        # 素材仍不足时的兜底: 依次补发送者、bot头像
-        if len(meme_images) < max_images:
-            if use_avatar := await self.get_avatar(event, send_id):
-                meme_images.insert(0, MemeImage(sender_name, use_avatar))
-        if len(meme_images) < max_images:
-            bot_avatar = await self._get_bot_avatar(event)
-            if not bot_avatar:
-                # Bot头像偶发下载失败: 等待后重试一次, 避免裸发双人meme误报素材不足
-                await asyncio.sleep(0.6)
+                    meme_images.append(MemeImage(sender_name, use_avatar))
+            if len(meme_images) < max_images:
                 bot_avatar = await self._get_bot_avatar(event)
-            if bot_avatar:
-                meme_images.insert(0, MemeImage("我", bot_avatar))
-        meme_images = meme_images[:max_images]
+                if not bot_avatar:
+                    await asyncio.sleep(0.6)
+                    bot_avatar = await self._get_bot_avatar(event)
+                if bot_avatar:
+                    meme_images.append(MemeImage("我", bot_avatar))
+            meme_images = meme_images[:max_images]
+        else:
+            # ---- v2.0.8: 按At与关键词的相对位置组装头像顺序 ----
+            # 语序: 施动者在动词(关键词)前, 受动者在后
+            #   摸摸 @A → 我摸A → 单图=A;          双图=[我, A]
+            #   @A 摸摸 → A摸我 → 单图=我(发送者); 双图=[A, 我]
+            if max_images >= 2 and at_img_ids:
+                # 双图meme(如击剑): 施动者在左, 受动者在右
+                at_part = [i for i in meme_images if id(i) in at_img_ids]
+                rest = [i for i in meme_images if id(i) not in at_img_ids]
+                meme_images = (at_part + rest) if at_before_keyword else (rest + at_part)
+                if len(meme_images) < max_images:
+                    if use_avatar := await self.get_avatar(event, send_id):
+                        if at_before_keyword:
+                            meme_images.append(MemeImage(sender_name, use_avatar))
+                        else:
+                            meme_images.insert(0, MemeImage(sender_name, use_avatar))
+            else:
+                if at_img_ids and at_before_keyword:
+                    # 单图meme且At在前: At者是施动者, 受动者=发送者 → 丢弃At头像改用sender
+                    meme_images = [i for i in meme_images if id(i) not in at_img_ids]
+            # 素材仍不足时的兜底: 依次补发送者、bot头像
+            if len(meme_images) < max_images:
+                if use_avatar := await self.get_avatar(event, send_id):
+                    meme_images.insert(0, MemeImage(sender_name, use_avatar))
+            if len(meme_images) < max_images:
+                bot_avatar = await self._get_bot_avatar(event)
+                if not bot_avatar:
+                    # Bot头像偶发下载失败: 等待后重试一次, 避免裸发双人meme误报素材不足
+                    await asyncio.sleep(0.6)
+                    bot_avatar = await self._get_bot_avatar(event)
+                if bot_avatar:
+                    meme_images.insert(0, MemeImage("我", bot_avatar))
+            meme_images = meme_images[:max_images]
 
         # 确保文本数量在min_texts到max_texts之间(文本参数足够即可)
         if len(texts) < min_texts and target_names:
